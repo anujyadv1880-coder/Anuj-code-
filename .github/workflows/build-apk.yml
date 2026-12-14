@@ -47,25 +47,69 @@ jobs:
             "$SDKMANAGER" --sdk_root="$SDK_ROOT" "platform-tools" "platforms;android-35" "build-tools;35.0.0"
           fi
 
+      - name: Cache release signing keystore
+        uses: actions/cache@v4
+        with:
+          path: .android-keystore
+          key: apexclimb-release-keystore-v1
+
+      - name: Ensure release signing keystore
+        run: |
+          mkdir -p .android-keystore
+          if [ ! -f .android-keystore/release.jks ] || [ ! -f .android-keystore/pass.txt ]; then
+            openssl rand -hex 16 > .android-keystore/pass.txt
+            PASS="$(cat .android-keystore/pass.txt)"
+            keytool -genkeypair -noprompt \
+              -keystore .android-keystore/release.jks \
+              -alias apexclimb \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -storepass "$PASS" \
+              -keypass "$PASS" \
+              -dname "CN=Apex Climb, OU=Mobile Games, O=ApexClimb, L=Delhi, ST=DL, C=IN"
+          fi
+
       - name: Install packages & sync Android web bundle
         run: |
           npm install --legacy-peer-deps
           npm run build
           npx cap sync android
 
-      - name: Build Android APK
+      - name: Build, align, sign & verify Release APK
         run: |
           sed -i 's/\r$//' android/gradlew || true
           if [ ! -f android/gradle/wrapper/gradle-wrapper.jar ]; then
             gradle -p android wrapper --gradle-version 8.11.1
           fi
           chmod +x android/gradlew
-          cd android
-          ./gradlew assembleDebug --no-daemon --stacktrace
+          (cd android && ./gradlew assembleRelease --no-daemon --stacktrace)
 
-      - name: Package APK file
-        run: |
-          cp android/app/build/outputs/apk/debug/app-debug.apk ApexClimb.apk
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          BUILD_TOOLS_DIR="$SDK_ROOT/build-tools/35.0.0"
+          if [ ! -x "$BUILD_TOOLS_DIR/apksigner" ]; then
+            BUILD_TOOLS_DIR="$(dirname "$(find "$SDK_ROOT/build-tools" -name apksigner -type f | sort -V | tail -n 1)")"
+          fi
+
+          UNSIGNED_APK="android/app/build/outputs/apk/release/app-release-unsigned.apk"
+          if [ ! -f "$UNSIGNED_APK" ]; then
+            UNSIGNED_APK="$(find android/app/build/outputs/apk/release -name '*.apk' | head -n 1)"
+          fi
+
+          "$BUILD_TOOLS_DIR/zipalign" -p -f 4 "$UNSIGNED_APK" app-release-aligned.apk
+          PASS="$(cat .android-keystore/pass.txt)"
+          "$BUILD_TOOLS_DIR/apksigner" sign \
+            --ks .android-keystore/release.jks \
+            --ks-key-alias apexclimb \
+            --ks-pass "pass:$PASS" \
+            --key-pass "pass:$PASS" \
+            --v1-signing-enabled true \
+            --v2-signing-enabled true \
+            --v3-signing-enabled true \
+            --out ApexClimb.apk \
+            app-release-aligned.apk
+
+          "$BUILD_TOOLS_DIR/apksigner" verify --verbose ApexClimb.apk
           ls -lh ApexClimb.apk
 
       - name: Upload ApexClimb.apk
