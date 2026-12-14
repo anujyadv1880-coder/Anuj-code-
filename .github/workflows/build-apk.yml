@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build-apk:
@@ -57,7 +57,7 @@ jobs:
         run: |
           mkdir -p .android-keystore
           if [ ! -f .android-keystore/release.jks ] || [ ! -f .android-keystore/pass.txt ]; then
-            openssl rand -hex 16 > .android-keystore/pass.txt
+            node -e "process.stdout.write(require('crypto').randomBytes(16).toString('hex'))" > .android-keystore/pass.txt
             PASS="$(cat .android-keystore/pass.txt)"
             keytool -genkeypair -noprompt \
               -keystore .android-keystore/release.jks \
@@ -76,43 +76,50 @@ jobs:
           npm run build
           npx cap sync android
 
-      - name: Build, align, sign & verify Release APK
+      - name: Build & verify signed Release APK
         run: |
           sed -i 's/\r$//' android/gradlew || true
           if [ ! -f android/gradle/wrapper/gradle-wrapper.jar ]; then
             gradle -p android wrapper --gradle-version 8.11.1
           fi
           chmod +x android/gradlew
+
+          PASS="$(cat .android-keystore/pass.txt)"
+          export APEX_KEYSTORE_FILE="${{ github.workspace }}/.android-keystore/release.jks"
+          export APEX_KEYSTORE_PASSWORD="$PASS"
+          export APEX_KEY_ALIAS="apexclimb"
+          export APEX_KEY_PASSWORD="$PASS"
+
           (cd android && ./gradlew assembleRelease --no-daemon --stacktrace)
 
+          RELEASE_APK="android/app/build/outputs/apk/release/app-release.apk"
+          if [ ! -f "$RELEASE_APK" ]; then
+            RELEASE_APK="$(find android/app/build/outputs/apk/release -name '*.apk' | head -n 1)"
+          fi
+          cp "$RELEASE_APK" ApexClimb.apk
+
           SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
-          BUILD_TOOLS_DIR="$SDK_ROOT/build-tools/35.0.0"
-          if [ ! -x "$BUILD_TOOLS_DIR/apksigner" ]; then
-            BUILD_TOOLS_DIR="$(dirname "$(find "$SDK_ROOT/build-tools" -name apksigner -type f | sort -V | tail -n 1)")"
+          APKSIGNER="$(find "$SDK_ROOT/build-tools" -name apksigner -type f | sort -V | tail -n 1 || true)"
+          if [ -n "$APKSIGNER" ]; then
+            "$APKSIGNER" verify --verbose ApexClimb.apk
           fi
-
-          UNSIGNED_APK="android/app/build/outputs/apk/release/app-release-unsigned.apk"
-          if [ ! -f "$UNSIGNED_APK" ]; then
-            UNSIGNED_APK="$(find android/app/build/outputs/apk/release -name '*.apk' | head -n 1)"
-          fi
-
-          "$BUILD_TOOLS_DIR/zipalign" -p -f 4 "$UNSIGNED_APK" app-release-aligned.apk
-          PASS="$(cat .android-keystore/pass.txt)"
-          "$BUILD_TOOLS_DIR/apksigner" sign \
-            --ks .android-keystore/release.jks \
-            --ks-key-alias apexclimb \
-            --ks-pass "pass:$PASS" \
-            --key-pass "pass:$PASS" \
-            --v1-signing-enabled true \
-            --v2-signing-enabled true \
-            --v3-signing-enabled true \
-            --out ApexClimb.apk \
-            app-release-aligned.apk
-
-          "$BUILD_TOOLS_DIR/apksigner" verify --verbose ApexClimb.apk
           ls -lh ApexClimb.apk
 
-      - name: Upload ApexClimb.apk
+      - name: Publish direct APK download on GitHub Releases
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view latest >/dev/null 2>&1; then
+            gh release upload latest ApexClimb.apk --clobber
+          else
+            gh release create latest ApexClimb.apk \
+              --target "${{ github.sha }}" \
+              --title "Apex Climb APK (Latest)" \
+              --notes "Direct Android APK download — tap ApexClimb.apk below to download and install."
+          fi
+
+      - name: Upload ApexClimb.apk artifact
         uses: actions/upload-artifact@v4
         with:
           name: ApexClimb-APK
